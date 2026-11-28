@@ -174,8 +174,20 @@ namespace ImmersiveFire
             // (TextureCache gives it out, IconTexture).
             try
             {
-                (icon, craftIcon) = BinIcon.Draw(root, FrontOf(root, hinge), DrawnIconSize, CraftIconSize);
-                if (icon != null) Main.Log.Msg($"[Bin] Icons drawn from the model ({DrawnIconSize} px, white {CraftIconSize} px)");
+                // Drawing takes a couple of seconds: done once, then kept as PNGs for the next starts.
+                icon = LoadIcon("bin_icon", DrawnIconSize, "ico_FirewoodBin_IMFI");
+                craftIcon = LoadIcon("bin_craft_icon", CraftIconSize, "ico_CraftItem__FirewoodBin_IMFI");
+                if (icon != null && craftIcon != null) Main.Log.Msg("[Bin] Icons loaded from " + IconFolder);
+                else
+                {
+                    (icon, craftIcon) = BinIcon.Draw(root, FrontOf(root, hinge), DrawnIconSize, CraftIconSize);
+                    if (icon != null)
+                    {
+                        Main.Log.Msg($"[Bin] Icons drawn from the model ({DrawnIconSize} px, white {CraftIconSize} px)");
+                        SaveIcon("bin_icon", icon);
+                        SaveIcon("bin_craft_icon", craftIcon);
+                    }
+                }
 #if VERBOSE
                 SaveForLook(icon, "bin_icon.png");
                 SaveForLook(craftIcon, "bin_craft_icon.png");
@@ -200,6 +212,58 @@ namespace ImmersiveFire
         private const int CraftIconSize = 256;
         private static Texture2D icon;          // coloured: inventory, crafting preview
         private static Texture2D craftIcon;     // white: the recipe list, like the game's ico_CraftItem__ icons
+
+        private static string IconFolder => System.IO.Path.Combine(MelonLoader.Utils.MelonEnvironment.UserDataDirectory, "ImmersiveFire");
+
+        /// <summary>The kept icon's file: the game's and this mod's version are in its name, so a new one is drawn after an update.</summary>
+        private static string IconFile(string name)
+        {
+            string version = Application.version + "_" + typeof(Main).Assembly.GetName().Version;
+            foreach (char c in System.IO.Path.GetInvalidFileNameChars()) version = version.Replace(c, '_');
+            return System.IO.Path.Combine(IconFolder, $"{name}_{version}.png");
+        }
+
+        /// <summary>A kept icon, or null (not there, not readable, not the size drawn).</summary>
+        private static Texture2D LoadIcon(string name, int size, string textureName)
+        {
+            try
+            {
+                string file = IconFile(name);
+                if (!System.IO.File.Exists(file)) return null;
+                var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                if (!ImageConversion.LoadImage(tex, System.IO.File.ReadAllBytes(file)) || tex.width != size || tex.height != size)
+                {
+                    Object.Destroy(tex);
+                    return null;
+                }
+                tex.wrapMode = TextureWrapMode.Clamp;
+                tex.name = textureName;
+                tex.hideFlags = HideFlags.DontUnloadUnusedAsset;
+                return tex;
+            }
+            catch (Exception e)
+            {
+                Main.Log.Warning("[Bin] Loading the kept icon: " + e.Message);
+                return null;
+            }
+        }
+
+        private static void SaveIcon(string name, Texture2D tex)
+        {
+            if (tex == null) return;
+            try
+            {
+                System.IO.Directory.CreateDirectory(IconFolder);
+                var png = ImageConversion.EncodeToPNG(tex);
+                var bytes = new byte[png.Length];
+                for (int i = 0; i < bytes.Length; i++) bytes[i] = png[i];
+                System.IO.File.WriteAllBytes(IconFile(name), bytes);
+            }
+            catch (Exception e)
+            {
+                Main.Log.Warning("[Bin] Keeping the icon: " + e.Message);
+            }
+        }
 
 #if VERBOSE
         /// <summary>Verbose builds: a drawn icon in UserData\ImmersiveFire, to look at outside the game.</summary>
@@ -544,6 +608,8 @@ namespace ImmersiveFire
 
         private static float nextBlueprintCheck;
         private static bool noBlueprint;
+        private static BlueprintData ourBlueprint;      // once it is in the list, and where
+        private static int ourBlueprintAt;
 
         /// <summary>Every few seconds until it is there: our blueprint next to the game's (the list may be rebuilt on load).</summary>
         private static void EnsureBlueprint()
@@ -553,13 +619,21 @@ namespace ImmersiveFire
             var manager = BlueprintManager.Instance;
             var all = manager?.m_AllBlueprints;
             if (all == null || all.Count == 0) return;
+            // Still where it was: nothing to look at (the whole list is only read again if it was rebuilt).
+            if (ourBlueprint != null && ourBlueprintAt < all.Count && all[ourBlueprintAt]?.Pointer == ourBlueprint.Pointer) return;
             BlueprintData source = null;
             for (int i = 0; i < all.Count; i++)
             {
                 var bp = all[i];
                 if (bp == null) continue;
-                if (bp.name == OurBlueprint) return; // there already
-                if (bp.name == SourceBlueprint) source = bp;
+                string name = bp.name;
+                if (name == OurBlueprint) // there already
+                {
+                    ourBlueprint = bp;
+                    ourBlueprintAt = i;
+                    return;
+                }
+                if (name == SourceBlueprint) source = bp;
             }
             var softwood = SoftwoodPrefab(all);
             var furniture = Template();
@@ -588,6 +662,8 @@ namespace ImmersiveFire
             ours.m_Locked = false;
             ours._Locked_k__BackingField = false;
             all.Add(ours);
+            ourBlueprint = ours;
+            ourBlueprintAt = all.Count - 1;
             if (manager.m_UnlockedBlueprints != null && !manager.m_UnlockedBlueprints.Contains(OurBlueprint))
                 manager.m_UnlockedBlueprints.Add(OurBlueprint);
             Main.Log.Msg($"[Bin] Blueprint added: {Softwood} x GEAR_Softwood at {ours.m_RequiredCraftingLocation}, " +
@@ -663,6 +739,10 @@ namespace ImmersiveFire
         // --- every frame ---
 
         private static float nextScan;
+        private static int scannedCount = -1;
+
+        /// <summary>A new scene: its decorations are looked at again.</summary>
+        public static void ScanAgain() => scannedCount = -1;
 
         /// <summary>Any piece of our furniture not yet a bin (should Awake have been missed) becomes one; gone ones go.</summary>
         private static void Scan()
@@ -670,12 +750,16 @@ namespace ImmersiveFire
             if (Time.time < nextScan) return;
             nextScan = Time.time + 2f;
             var all = DecorationItem.s_DecorationItems;
-            if (all != null)
+            // The same number of decorations as at the last look: nothing new to find.
+            if (all != null && all.Count != scannedCount)
+            {
+                scannedCount = all.Count;
                 for (int i = 0; i < all.Count; i++)
                 {
                     var deco = all[i];
                     if (deco != null && !bins.ContainsKey(deco.gameObject.Pointer) && IsFurniture(deco)) Make(deco.gameObject);
                 }
+            }
             Reset();
         }
 
