@@ -39,6 +39,7 @@ namespace ImmersiveFire
             Spawner.Close();
 #endif
             FirewoodBins.Reset();
+            FirewoodBins.ScanAgain();
         }
 
         public override void OnUpdate()

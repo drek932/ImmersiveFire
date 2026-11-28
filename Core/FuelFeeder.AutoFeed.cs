@@ -71,7 +71,10 @@ namespace ImmersiveFire
             if (fire == null) return null;
             foreach (var w in fires)
                 if (w.Fire != null && w.Fire.Pointer == fire.Pointer) return w.Fi;
-            return fire.GetComponentInParent<FireplaceInteraction>();
+            var found = fire.GetComponentInParent<FireplaceInteraction>();
+            // A fire that isn't watched yet: look for the fires again soon.
+            if (found != null) firesChanged = true;
+            return found;
         }
 
         private static void AutoFeedTick(Vector3 playerPos)

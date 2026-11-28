@@ -19,7 +19,8 @@ namespace ImmersiveFire
     internal static partial class FuelFeeder
     {
         private const float ScanEvery = 0.1f;       // s, items lying in the zones
-        private const float FiresEvery = 3f;        // s, look for new / removed fires
+        private const float FiresEvery = 20f;       // s, look for new / removed fires anyway (the game's fire list asks for it sooner)
+        private const float FiresSoon = 1f;         // s, at the earliest between two looks asked for by the game's fire list
         private const float NearPlayer = 25f;       // m, fires farther away are not watched
         private const float SettledMove = 0.01f;    // m between two scans: the item came to rest
 
@@ -55,13 +56,19 @@ namespace ImmersiveFire
         }
 
         private static readonly List<Watched> fires = new();
-        private static float nextScan, nextFires;
+        private static float nextScan, nextFires, nextFiresSoon;
+        private static bool firesChanged;
+        private static readonly Dictionary<IntPtr, Watched> byPointer = new();
+        private static readonly List<IntPtr> gone = new();
+        private static readonly Dictionary<IntPtr, GearItem> zoneFuel = new();
         private static int gearMask = -1;
 
         public static void Reset()
         {
             fires.Clear();
-            nextScan = nextFires = 0f;
+            byPointer.Clear();
+            nextScan = nextFires = nextFiresSoon = 0f;
+            firesChanged = false;
             heldKey = IntPtr.Zero;
             thrown.Clear();
             StoveDoors.Reset();
@@ -74,9 +81,11 @@ namespace ImmersiveFire
             var player = GameManager.GetPlayerTransform();
             if (player == null) return;
             float now = Time.time;
-            if (now >= nextFires)
+            if (now >= nextFires || (firesChanged && now >= nextFiresSoon))
             {
+                firesChanged = false;
                 nextFires = now + FiresEvery;
+                nextFiresSoon = now + FiresSoon;
                 RefreshFires();
             }
 
@@ -148,7 +157,8 @@ namespace ImmersiveFire
             foreach (var fi in found)
             {
                 if (fi == null || fi.Fire == null) continue;
-                var known = fires.Find(w => w.Fi != null && w.Fi.Pointer == fi.Pointer);
+                byPointer.TryGetValue(fi.Pointer, out var known);
+                if (known != null && known.Fi == null) known = null;
                 if (known == null)
                 {
                     var kind = FireZone.KindOf(fi);
@@ -168,6 +178,27 @@ namespace ImmersiveFire
             }
             fires.Clear();
             fires.AddRange(keep);
+            byPointer.Clear();
+            foreach (var w in keep) byPointer[w.Fi.Pointer] = w;
+        }
+
+        // The game's own list of fires changes: the fires are looked for again soon, not only every FiresEvery.
+        [HarmonyLib.HarmonyPatch(typeof(FireManager), nameof(FireManager.AddFire))]
+        private static class FireAdded
+        {
+            private static void Postfix() => firesChanged = true;
+        }
+
+        [HarmonyLib.HarmonyPatch(typeof(FireManager), nameof(FireManager.RemoveFire), typeof(Fire))]
+        private static class FireRemoved
+        {
+            private static void Postfix() => firesChanged = true;
+        }
+
+        [HarmonyLib.HarmonyPatch(typeof(FireManager), nameof(FireManager.RemoveFire), typeof(Fire), typeof(bool))]
+        private static class FireRemovedFor
+        {
+            private static void Postfix() => firesChanged = true;
         }
 
         private static int nearFrame = -1;
@@ -427,8 +458,12 @@ namespace ImmersiveFire
             // Forget items that left the zone: put back in, they count as new.
             Forget(w.LeftAlone, inZone);
             Forget(w.Asked, inZone);
-            foreach (var key in new List<IntPtr>(w.LastSeen.Keys)) if (!inZone.ContainsKey(key)) w.LastSeen.Remove(key);
-            foreach (var key in new List<IntPtr>(w.Told.Keys)) if (!inZone.ContainsKey(key)) w.Told.Remove(key);
+            gone.Clear();
+            foreach (var key in w.LastSeen.Keys) if (!inZone.ContainsKey(key)) gone.Add(key);
+            foreach (var key in gone) w.LastSeen.Remove(key);
+            gone.Clear();
+            foreach (var key in w.Told.Keys) if (!inZone.ContainsKey(key)) gone.Add(key);
+            foreach (var key in gone) w.Told.Remove(key);
 
             bool burning = w.Burning;
             foreach (var (key, gi) in inZone)
@@ -486,7 +521,9 @@ namespace ImmersiveFire
         /// <summary>Fuel lying in the zone, by object pointer.</summary>
         private static Dictionary<IntPtr, GearItem> FuelInZone(Watched w)
         {
-            var result = new Dictionary<IntPtr, GearItem>();
+            // The same dictionary every time: the scan uses it before the next one.
+            var result = zoneFuel;
+            result.Clear();
             var hits = Physics.OverlapSphere(w.Zone.Center, w.Zone.Reach, gearMask, QueryTriggerInteraction.Collide);
             var pm = GameManager.GetPlayerManagerComponent();
             // Items PerfectPlacement is moving as a group are handled with the held one (CheckHeld).
